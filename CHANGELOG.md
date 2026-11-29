@@ -5,6 +5,23 @@ first, in the form `## [X.Y.Z] - YYYY-MM-DD`. Merging it to `main` tags
 `vX.Y.Z` and publishes a GitHub release with that section as the notes.
 Consumers pin a tag in `.buildkite/pipeline.yml`.
 
+## [1.5.0] - 2026-11-29
+
+### Added
+
+- `comments` check: fails when tracked Swift, TypeScript, JavaScript, Python,
+  or shell code contains a comment, a docstring, or a suppression directive.
+  It parses the staged bytes of each file with ast-grep 0.51.3, so it also
+  works as a pre-commit hook, and fails on a file ast-grep cannot read. It
+  allows a leading shebang with an absolute interpreter path and the
+  `swift-tools-version` line, and skips files that a staged `.gitattributes`
+  file marks vendored or generated. It is not added to the Python ML
+  pipelines.
+
+### Changed
+
+- `lib/install-release.sh` also extracts `.zip` releases.
+
 ## [1.4.0] - 2026-11-06
 
 ### Added
