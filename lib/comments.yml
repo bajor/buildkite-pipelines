@@ -1,51 +1,75 @@
 # ast-grep rules for checks/comments.sh, one document per rule. Each language
-# reports its comment nodes; Python also reports statements that are only a
-# string, which covers docstrings. Parse errors are not reported: the grammars
-# lag some valid syntax, such as Swift's `for try await`, and still lex the
-# comments around and inside such code.
+# reports its comment nodes and any shebang that checks/comments.sh did not
+# blank; Python also reports statements that are only a string, which covers
+# docstrings. Parse errors are not reported: the grammars lag some valid
+# syntax, such as Swift's `for try await`, and still lex the comments around
+# and inside such code.
 id: swift-comment
 language: Swift
 severity: error
-message: Remove this comment.
+message: Remove this comment, or split a string that contains `/*`.
+utils:
+  # The Swift grammar lexes `/*` at the start of a string segment, as in
+  # "/**/*.swift", as a block comment. The node is a direct child of the
+  # string literal, and the nearest `\(` or `)` before it, if any, is the `)`
+  # that closes an interpolation; a real comment there is inside `\(...)`.
+  # It is string text only if it cannot have run past the string: no quote,
+  # backslash, or line break in a single-line string, and no `"""` or
+  # backslash in a multi-line string.
+  string-text:
+    kind: multiline_comment
+    not:
+      follows:
+        regex: '^\\\($'
+        stopBy:
+          regex: '^(\\\(|\))$'
+    any:
+      - all:
+          - inside:
+              kind: line_string_literal
+          - regex: '^[^"\\\r\n]*$'
+      - all:
+          - inside:
+              kind: multi_line_string_literal
+          - not:
+              regex: '"""|\\'
 rule:
   any:
     - kind: comment
     - kind: multiline_comment
-  # The Swift grammar lexes `/*` at the start of a single-line string segment,
-  # as in "/**/*.swift", as a block comment. Such a node is a direct child of
-  # the string literal; a real comment there touches an interpolation.
+    - kind: shebang_line
   not:
-    all:
-      - kind: multiline_comment
-      - inside:
-          kind: line_string_literal
-      - not:
-          follows:
-            kind: interpolated_expression
-      - not:
-          precedes:
-            kind: interpolated_expression
+    matches: string-text
 ---
 id: typescript-comment
 language: TypeScript
 severity: error
 message: Remove this comment.
 rule:
-  kind: comment
+  any:
+    - kind: comment
+    - kind: html_comment
+    - kind: hash_bang_line
 ---
 id: tsx-comment
 language: Tsx
 severity: error
 message: Remove this comment.
 rule:
-  kind: comment
+  any:
+    - kind: comment
+    - kind: html_comment
+    - kind: hash_bang_line
 ---
 id: javascript-comment
 language: JavaScript
 severity: error
 message: Remove this comment.
 rule:
-  kind: comment
+  any:
+    - kind: comment
+    - kind: html_comment
+    - kind: hash_bang_line
 ---
 id: python-comment
 language: Python
@@ -64,6 +88,9 @@ rule:
     any:
       - kind: string
       - kind: concatenated_string
+    stopBy:
+      not:
+        kind: parenthesized_expression
 ---
 id: bash-comment
 language: Bash

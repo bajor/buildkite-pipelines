@@ -10,6 +10,9 @@ setup() {
 let url = "https://example.com/a//b"
 let glob = "/**/*.swift"
 let marker = "\(url) /* not a comment */"
+let multi = """
+    /**/*.swift \(glob)/* text */
+    """
 EOF
   cat > page.ts <<'EOF'
 const pattern = /\/\//g;
@@ -51,7 +54,7 @@ EOF
   [[ "$output" == *"14 findings in 14 source files"* ]]
 }
 
-@test "fails on block comments, documentation comments, and Python docstrings" {
+@test "fails on block, documentation, and HTML-like comments and on docstrings in parentheses" {
   cat > Model.swift <<'EOF'
 /// Documents the model.
 struct Model {}
@@ -66,7 +69,11 @@ EOF
 def f():
     """Documents f."""
     return 1
+def g():
+    ("Documents g.")
+    return 1
 EOF
+  printf 'var x = 1;\n<!-- an HTML-like comment\nx = 2;\n--> closing comment\n' > legacy.cjs
   commit_all
   run "$PLUGIN_DIR/checks/comments.sh"
   [ "$status" -eq 1 ]
@@ -75,11 +82,36 @@ EOF
   [[ "$output" == *"Model.swift:4:24: error[swift-comment]"* ]]
   [[ "$output" == *"api.ts:1:1: error[typescript-comment]"* ]]
   [[ "$output" == *"tool.py:2:5: error[python-docstring]"* ]]
+  [[ "$output" == *"tool.py:5:5: error[python-docstring]"* ]]
+  [[ "$output" == *"legacy.cjs:2:1: error[javascript-comment]"* ]]
+  [[ "$output" == *"legacy.cjs:4:1: error[javascript-comment]"* ]]
+}
+
+@test "fails on a comment anywhere in a Swift interpolation and on a string /* that may run past its string" {
+  cat > Interpolation.swift <<'EOF'
+let x = 1
+print("\(x, /* trailing */)")
+print("\(/* first */ /* second */ x)")
+EOF
+  cat > Glob.swift <<'EOF'
+let include = "/*"
+// Skips generated sources.
+let exclude = "**/*.generated.swift"
+EOF
+  commit_all
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Interpolation.swift:2:13: error[swift-comment]"* ]]
+  [[ "$output" == *"Interpolation.swift:3:10: error[swift-comment]"* ]]
+  [[ "$output" == *"Interpolation.swift:3:22: error[swift-comment]"* ]]
+  [[ "$output" == *"Glob.swift:1:16: error[swift-comment]"* ]]
 }
 
 @test "allows a shebang that starts a file and the swift-tools-version line of a manifest" {
   printf '#!/usr/bin/env python3\nprint(1)\n' > tool.py
-  printf '#!/usr/bin/env bash\necho ok\n' > run.sh
+  printf '#!/usr/bin/env bash\r\necho ok\r\n' > run.sh
+  printf '#!/usr/bin/swift\nprint(1)\n' > Script.swift
+  printf '#!/usr/bin/env -S deno run\nconsole.log(1);\n' > cli.ts
   printf '// swift-tools-version:6.0\nimport PackageDescription\n' > Package.swift
   commit_all
   run "$PLUGIN_DIR/checks/comments.sh"
@@ -98,6 +130,23 @@ EOF
   [[ "$output" == *"Package.swift:2:1: error[swift-comment]"* ]]
 }
 
+@test "fails on a first line that is not an absolute-path shebang or that hides a second line" {
+  printf '#! Explains this module.\nprint(1)\n' > note.py
+  printf '#! Explains this file.\nprint(1)\n' > Note.swift
+  printf '#!/usr/bin/env python3\r# hidden\rprint(1)\r' > cr.py
+  printf '#!/usr/bin/env node\xe2\x80\xa8/* hidden */ console.log(1)\n' > cli.js
+  mkdir Tools
+  printf '// swift-tools-version:6.0 and a note\n' > Tools/Package.swift
+  commit_all
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"note.py:1:1: error[python-comment]"* ]]
+  [[ "$output" == *"Note.swift:1:1: error[swift-comment]"* ]]
+  [[ "$output" == *"cr.py:1:1: error[python-comment]"* ]]
+  [[ "$output" == *"cli.js:1:1: error[javascript-comment]"* ]]
+  [[ "$output" == *"Tools/Package.swift:1:1: error[swift-comment]"* ]]
+}
+
 @test "checks the staged version of a file, not the working tree" {
   echo "let a = 1 // staged" > App.swift
   git add App.swift
@@ -107,17 +156,71 @@ EOF
   [[ "$output" == *"App.swift:1:11: error[swift-comment]"* ]]
 }
 
+@test "checks the staged bytes when .gitattributes sets a working-tree encoding" {
+  echo "*.sh working-tree-encoding=UTF-16LE" > .gitattributes
+  git add .gitattributes
+  blob="$(echo "echo ok # note" | git hash-object -w --no-filters --stdin)"
+  git update-index --add --cacheinfo "100644,$blob,run.sh"
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"run.sh:1:9: error[bash-comment]"* ]]
+}
+
+@test "checks every staged file when run from a subdirectory with a skip-worktree entry" {
+  mkdir sub
+  echo "x = 1  # top" > top.py
+  echo "x = 1  # sub" > sub/nested.py
+  commit_all
+  git update-index --skip-worktree top.py
+  rm top.py
+  cd sub
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"top.py:1:8: error[python-comment]"* ]]
+  [[ "$output" == *"sub/nested.py:1:8: error[python-comment]"* ]]
+}
+
+@test "fails on a file that ast-grep cannot read" {
+  printf 'name = "caf\xe9"  # comment\n' > latin.py
+  commit_all
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"latin.py:1:1: error[unreadable-file]"* ]]
+}
+
+@test "ignores an ast-grep configuration in a directory above its temporary files" {
+  printf 'languageGlobs:\n  html: ["*.py"]\n' > sgconfig.yml
+  echo "x = 1  # note" > tool.py
+  commit_all
+  mkdir .tmp
+  TMPDIR="$PWD/.tmp" run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
+}
+
 @test "checks an extensionless script by its shebang's interpreter and skips other files" {
   mkdir .githooks
   printf '#!/usr/bin/env bash\necho ok # note\n' > .githooks/pre-commit
   printf '#!/usr/bin/env -S python3 -u\nprint(1)  # note\n' > tool
+  printf '#!/bin/sh\necho ok # note\n' > ./--globs=x
   printf 'test:\n\t# not read\n' > Makefile
   commit_all
   run "$PLUGIN_DIR/checks/comments.sh"
   [ "$status" -eq 1 ]
   [[ "$output" == *".githooks/pre-commit:2:9: error[bash-comment]"* ]]
   [[ "$output" == *"tool:2:11: error[python-comment]"* ]]
+  [[ "$output" == *"--globs=x:2:9: error[bash-comment]"* ]]
   [[ "$output" != *"Makefile"* ]]
+}
+
+@test "fails when a script's name with its extension is a staged directory" {
+  mkdir -p bin/deploy.sh
+  printf '#!/usr/bin/env bash\necho ok # note\n' > bin/deploy
+  echo "notes" > bin/deploy.sh/NOTES
+  commit_all
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot check bin/deploy as bin/deploy.sh"* ]]
 }
 
 @test "fails on an extensionless script whose interpreter has no grammar" {
@@ -138,6 +241,17 @@ EOF
   run "$PLUGIN_DIR/checks/comments.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"Skipped 2 files marked linguist-vendored or linguist-generated."* ]]
+}
+
+@test "ignores attributes that are not in a staged .gitattributes file" {
+  echo "x = 1  # note" > tool.py
+  commit_all
+  echo "*.py linguist-vendored" > "$BATS_TEST_TMPDIR/attributes"
+  echo "*.py linguist-generated" > .git/info/attributes
+  run env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.attributesFile \
+    GIT_CONFIG_VALUE_0="$BATS_TEST_TMPDIR/attributes" "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
 }
 
 @test "reports only the comment in valid code that its grammar cannot fully parse" {

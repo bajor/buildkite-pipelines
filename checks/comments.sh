@@ -7,29 +7,37 @@
 #
 # Reads each file as staged in the index, so a pre-commit hook checks what the
 # commit will contain; in CI the index matches the checked-out commit.
-# Allowed: a shebang that starts a file, and the `// swift-tools-version:`
-# first line of a Swift package manifest. Files that .gitattributes marks
-# linguist-vendored or linguist-generated are skipped.
+# Allowed: a shebang with an absolute interpreter path that starts a file, and
+# the `// swift-tools-version:` first line of a Swift package manifest. Files that the staged .gitattributes files mark linguist-vendored
+# or linguist-generated are skipped. A file ast-grep cannot read fails.
 set -euo pipefail
 
 plugin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/install-release.sh
 source "$plugin_dir/lib/install-release.sh"
+cd "$(git rev-parse --show-toplevel)"
 
 readonly ast_grep_version="0.51.3"
 readonly rules="$plugin_dir/lib/comments.yml"
 readonly source_extension='\.(swift|ts|mts|cts|tsx|js|mjs|cjs|jsx|py|pyi|sh|bash|bats)$'
 readonly swift_manifest='(^|/)Package(@swift-[0-9.]+)?\.swift$'
-readonly swift_tools_line='^//[[:space:]]*swift-tools-version:'
+readonly swift_tools_line='^//[[:space:]]*swift-tools-version:[[:space:]]*[0-9]+(\.[0-9]+){0,2}[[:space:]]*$'
 # Captures a shebang's interpreter after any directory and any
 # `env [-options]`, for example `bash` in `#!/usr/bin/env -S bash -e`.
 readonly shebang='^#![[:space:]]*([^[:space:]]*/)?(env([[:space:]]+-[^[:space:]]*)*[[:space:]]+([^[:space:]]*/)?)?([^[:space:]/]+)'
+readonly absolute_shebang='^#![[:space:]]*/'
+readonly skipped_file='^sg: entity\|file\|(.*): skipped=([[:alnum:]]+)$'
+readonly file_summary='^sg: summary\|file: scannedFileCount=[0-9]+,skippedFileCount=([0-9]+)$'
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/comments.XXXXXX")"
 trap 'rm -rf "$work_dir"' EXIT
-readonly tree="$work_dir/tree" scripts="$work_dir/scripts" report="$work_dir/report"
-mkdir "$tree" "$scripts"
+readonly tree="$work_dir/tree" scripts="$work_dir/scripts" attributes="$work_dir/attributes"
+readonly isolated="$work_dir/git" empty="$work_dir/empty" report="$work_dir/report"
+readonly candidate_index="$work_dir/candidate-index"
+readonly ast_grep_config="$work_dir/sgconfig.yml"
+mkdir "$tree" "$scripts" "$attributes" "$empty"
 : > "$report"
+echo 'ruleDirs: []' > "$ast_grep_config"
 
 fail() {
   echo "comments: $*" >&2
@@ -40,18 +48,54 @@ count_paths() {
   tr -cd '\0' < "$1" | wc -c | tr -d ' '
 }
 
+# Runs git with work tree $1 on $isolated, an empty repository that reads the
+# checked repository's objects. Only files in $1 and the index in
+# $GIT_INDEX_FILE give it attributes; info/attributes, attr.tree, and the
+# global and system attributes files cannot.
+isolated_git() {
+  local work_tree="$1"
+  shift
+  GIT_ATTR_NOSYSTEM=1 git -C "$work_tree" --git-dir="$isolated" --work-tree="$work_tree" \
+    -c core.attributesFile=/dev/null "$@"
+}
+
+# Creates $isolated with the checked repository's object format, reading its
+# objects through an alternate, so no object is copied.
+create_isolated_repository() {
+  local objects
+  objects="$(cd "$(git rev-parse --git-path objects)" && pwd)"
+  isolated_git "$empty" init -q --template= --object-format="$(git rev-parse --show-object-format)"
+  mkdir -p "$isolated/objects/info"
+  echo "$objects" > "$isolated/objects/info/alternates"
+}
+
+# Writes the staged entries in file $1 to a new index file $2. It has no
+# skip-worktree bits from a sparse checkout.
+write_index() {
+  GIT_INDEX_FILE="$2" isolated_git "$empty" update-index -z --index-info < "$1"
+}
+
+# Checks out the NUL-separated paths in file $1 from index file $2 into
+# directory prefix $3. When the index holds no .gitattributes entry, no
+# attribute converts the staged bytes, because the work tree is empty.
+check_out_index() {
+  GIT_INDEX_FILE="$2" isolated_git "$empty" checkout-index -z --stdin --prefix="$3" < "$1"
+}
+
 # Prints the NUL-separated paths read from stdin whose staged .gitattributes
 # do not set attribute $1. check-attr answers with path, name, value triples.
 without_attribute() {
   local path value
-  git check-attr --cached -z --stdin "$1" |
+  GIT_INDEX_FILE="$work_dir/no-index" isolated_git "$attributes" check-attr -z --stdin "$1" |
     while IFS= read -r -d '' path && IFS= read -r -d '' _ && IFS= read -r -d '' value; do
       [[ "$value" == set || "$value" == true ]] || printf '%s\0' "$path"
     done
 }
 
 # Writes to $1 the staged regular files that have a source extension or no
-# extension at all, leaving out vendored and generated files.
+# extension at all, leaving out vendored and generated files, and indexes
+# them in $candidate_index. Copies the staged .gitattributes files to
+# $attributes.
 select_files() {
   local entry meta path
   git ls-files --stage -z > "$work_dir/index"
@@ -59,10 +103,18 @@ select_files() {
     meta="${entry%%$'\t'*}"
     path="${entry#*$'\t'}"
     [[ "$meta" =~ ^100(644|755)\ [0-9a-f]+\ 0$ ]] || continue
-    if [[ "$path" =~ $source_extension || "${path##*/}" != *.* ]]; then
+    if [[ "${path##*/}" == .gitattributes ]]; then
+      printf '%s\0' "$entry" >&3
+      printf '%s\0' "$path" >&4
+    elif [[ "$path" =~ $source_extension || "${path##*/}" != *.* ]]; then
+      printf '%s\0' "$entry" >&5
       printf '%s\0' "$path"
     fi
-  done < "$work_dir/index" > "$work_dir/candidates"
+  done < "$work_dir/index" > "$work_dir/candidates" 3> "$work_dir/attribute-entries" \
+    4> "$work_dir/attribute-paths" 5> "$work_dir/candidate-entries"
+  write_index "$work_dir/attribute-entries" "$work_dir/attribute-index"
+  check_out_index "$work_dir/attribute-paths" "$work_dir/attribute-index" "$attributes/"
+  write_index "$work_dir/candidate-entries" "$candidate_index"
   without_attribute linguist-vendored < "$work_dir/candidates" |
     without_attribute linguist-generated > "$1"
 }
@@ -78,8 +130,8 @@ check_out() {
       printf '%s\0' "$path" >&4
     fi
   done < "$1" 3> "$work_dir/sources" 4> "$work_dir/extensionless"
-  git checkout-index -z --stdin --prefix="$tree/" < "$work_dir/sources"
-  git checkout-index -z --stdin --prefix="$scripts/" < "$work_dir/extensionless"
+  check_out_index "$work_dir/sources" "$candidate_index" "$tree/"
+  check_out_index "$work_dir/extensionless" "$candidate_index" "$scripts/"
 }
 
 # Prints the extension whose grammar parses the interpreter of shebang line
@@ -107,6 +159,8 @@ type_scripts() {
     if [[ "$first" != '#!'* ]]; then
       rm "$scripts/$path"
     elif [[ -n "$extension" ]]; then
+      [[ ! -e "$scripts/$path.$extension" ]] ||
+        fail "cannot check $path as $path.$extension, a staged directory; rename one of them"
       mv "$scripts/$path" "$scripts/$path.$extension"
       printf '%s\0%s\0' "$path" "$extension" >> "$work_dir/typed"
     else
@@ -115,16 +169,27 @@ type_scripts() {
   done < "$work_dir/extensionless"
 }
 
-# Blanks line 1 of a checked-out file when it is a shebang, or the
-# swift-tools-version line of a Swift package manifest. The kernel and SwiftPM
-# need these lines, so they are not comments; line numbers stay the same.
+# Succeeds when line 1 of checked-out file $1 is a line the kernel or SwiftPM
+# needs: a shebang with an absolute interpreter path, or the
+# swift-tools-version line of a package manifest. A carriage return or a
+# Unicode line or paragraph separator inside line 1 fails it, because a
+# grammar would start a new line there that blanking line 1 would hide.
+allowed_first_line() {
+  local first=""
+  IFS= read -r first < "$1" || true
+  first="${first%$'\r'}"
+  [[ "$first" != *$'\r'* && "$first" != *$'\xe2\x80\xa8'* && "$first" != *$'\xe2\x80\xa9'* ]] || return 1
+  [[ "$first" =~ $absolute_shebang || ("$1" =~ $swift_manifest && "$first" =~ $swift_tools_line) ]]
+}
+
+# Blanks line 1 of each checked-out file whose first line is allowed, so
+# ast-grep does not report it; line numbers stay the same. The rules report
+# any other shebang.
 blank_allowed_first_lines() {
-  local file first
+  local file
   find "$tree" "$scripts" -type f -print0 > "$work_dir/files"
   while IFS= read -r -d '' file; do
-    first=""
-    IFS= read -r first < "$file" || true
-    if [[ "$first" == '#!'* || ("$file" =~ $swift_manifest && "$first" =~ $swift_tools_line) ]]; then
+    if allowed_first_line "$file"; then
       { echo; tail -n +2 "$file"; } > "$work_dir/rewritten"
       mv "$work_dir/rewritten" "$file"
     fi
@@ -145,23 +210,43 @@ install_ast_grep() {
     "$expected_sha256" ast-grep "$work_dir"
 }
 
+# Reports each file that ast-grep's log $1 says it skipped, such as a file
+# that is not UTF-8, showing path $2 when given. Fails when the log does not
+# name every skipped file.
+report_skipped() {
+  local log="$1" shown="$2" line named=0 total=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ $skipped_file ]]; then
+      echo "${shown:-${BASH_REMATCH[1]}}:1:1: error[unreadable-file]: ast-grep skipped this file (${BASH_REMATCH[2]}), so its comments are unchecked." >> "$report"
+      named=$((named + 1))
+    elif [[ "$line" =~ $file_summary ]]; then
+      total="${BASH_REMATCH[1]}"
+    fi
+  done < "$log"
+  [[ -n "$total" ]] || fail "ast-grep did not report how many files it skipped"
+  ((named == total)) || fail "ast-grep skipped $total files but named $named"
+}
+
 # Runs ast-grep on target $2 inside directory $1 and appends its diagnostics
 # to the report, showing path $3 instead of the target when given.
 scan() {
   local dir="$1" target="$2" shown="${3:-}" status=0 line
-  (cd "$dir" && "$ast_grep" scan --rule "$rules" --report-style short --color never \
+  (cd "$dir" && "$ast_grep" scan --config "$ast_grep_config" --rule "$rules" \
+    --report-style short --color never --inspect entity \
     --no-ignore hidden --no-ignore dot --no-ignore exclude --no-ignore global \
-    --no-ignore parent --no-ignore vcs "$target") > "$work_dir/diagnostics" 2> "$work_dir/errors" || status=$?
+    --no-ignore parent --no-ignore vcs -- "$target") > "$work_dir/diagnostics" 2> "$work_dir/log" || status=$?
   if ((status != 0)) && [[ ! -s "$work_dir/diagnostics" ]]; then
-    cat "$work_dir/errors" >&2
+    grep -v '^sg: ' "$work_dir/log" >&2 || true
     fail "ast-grep exited with status $status"
   fi
+  report_skipped "$work_dir/log" "$shown"
   while IFS= read -r line; do
     [[ -z "$shown" ]] || line="$shown:${line#"$target":}"
     echo "$line"
   done < "$work_dir/diagnostics" >> "$report"
 }
 
+create_isolated_repository
 select_files "$work_dir/selected"
 check_out "$work_dir/selected"
 type_scripts
