@@ -1,0 +1,73 @@
+# ast-grep rules for checks/comments.sh, one document per rule. Each language
+# reports its comment nodes; Python also reports statements that are only a
+# string, which covers docstrings. Parse errors are not reported: the grammars
+# lag some valid syntax, such as Swift's `for try await`, and still lex the
+# comments around and inside such code.
+id: swift-comment
+language: Swift
+severity: error
+message: Remove this comment.
+rule:
+  any:
+    - kind: comment
+    - kind: multiline_comment
+  # The Swift grammar lexes `/*` at the start of a single-line string segment,
+  # as in "/**/*.swift", as a block comment. Such a node is a direct child of
+  # the string literal; a real comment there touches an interpolation.
+  not:
+    all:
+      - kind: multiline_comment
+      - inside:
+          kind: line_string_literal
+      - not:
+          follows:
+            kind: interpolated_expression
+      - not:
+          precedes:
+            kind: interpolated_expression
+---
+id: typescript-comment
+language: TypeScript
+severity: error
+message: Remove this comment.
+rule:
+  kind: comment
+---
+id: tsx-comment
+language: Tsx
+severity: error
+message: Remove this comment.
+rule:
+  kind: comment
+---
+id: javascript-comment
+language: JavaScript
+severity: error
+message: Remove this comment.
+rule:
+  kind: comment
+---
+id: python-comment
+language: Python
+severity: error
+message: Remove this comment.
+rule:
+  kind: comment
+---
+id: python-docstring
+language: Python
+severity: error
+message: Remove this string statement; a docstring is a comment.
+rule:
+  kind: expression_statement
+  has:
+    any:
+      - kind: string
+      - kind: concatenated_string
+---
+id: bash-comment
+language: Bash
+severity: error
+message: Remove this comment.
+rule:
+  kind: comment

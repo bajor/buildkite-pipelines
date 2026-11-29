@@ -197,6 +197,55 @@ branch it also fails unless that version is higher than the newest version on
 the base branch, so every change adds a release. The base branch is
 `CHANGELOG_BASE_BRANCH`, else the pull request base, else the pipeline's
 default branch, else `main`.
+
+### `comments`
+
+Fails when tracked source code contains a comment: a line, block, or
+documentation comment, a Python docstring, or a suppression such as
+`// swiftlint:disable`, `// eslint-disable`, or `# noqa`. Each file is parsed
+with the tree-sitter grammar in ast-grep 0.51.3, downloaded from GitHub and
+checked against a pinned SHA-256, so `//` in a URL string or `#` in a heredoc
+is not a comment. Each finding names the file, line, column, and rule, for
+example `App.swift:3:11: error[swift-comment]: Remove this comment.`
+
+| Files | Grammar |
+|-------|---------|
+| `.swift` | Swift |
+| `.ts`, `.mts`, `.cts`, `.tsx` | TypeScript |
+| `.js`, `.mjs`, `.cjs`, `.jsx` | JavaScript |
+| `.py`, `.pyi` | Python |
+| `.sh`, `.bash`, `.bats` | Bash |
+| No extension, with a shebang naming `sh`, `bash`, `dash`, `python`, `python3`, or `node` | That interpreter's grammar |
+
+- It reads the staged version of each file, so as a pre-commit hook it checks
+  exactly what the commit will contain. In CI the index matches the
+  checked-out commit.
+- Allowed: a shebang that starts a file, and the `// swift-tools-version:`
+  first line of `Package.swift`.
+- Skipped: files that `.gitattributes` marks `linguist-vendored` or
+  `linguist-generated`, such as vendored third-party source. A
+  `.gitattributes` line can exclude any path, so review changes to it.
+- An extensionless file whose shebang names another interpreter fails; give it
+  a supported extension. Other files, such as Markdown, YAML, and `Makefile`,
+  are not read.
+- Parse errors do not fail the check. The grammars lag some valid syntax, such
+  as Swift's `for try await` and TypeScript variance annotations, and still
+  find the comments in it; the compiler checks syntax.
+- Needs `unzip`.
+
+It is not part of a pipeline template. Add it as its own step:
+
+```yaml
+steps:
+  - label: ":no_entry_sign: Comments"
+    plugins:
+      - https://github.com/bajor/buildkite-pipelines#v1.5.0:
+          check: comments
+```
+
+To run it before each commit, call `<plugin>/checks/comments.sh` from the
+repository's pre-commit hook.
+
 ## Run the checks before pushing
 
 Buildkite builds cost money, so find failures locally first. From the root of a
@@ -241,8 +290,8 @@ and [ShellCheck](https://www.shellcheck.net/).
 make test   # ShellCheck, then every bats test
 ```
 
-The tests for `secrets`, `python`, `apple-silicon`, `linux-nvidia`, and `run-local` download
-gitleaks, uv, Python, and packages, so they need network access. GitHub Actions
+The tests for `secrets`, `comments`, `python`, `apple-silicon`, `linux-nvidia`, and `run-local` download
+gitleaks, ast-grep, uv, Python, and packages, so they need network access. GitHub Actions
 runs `make test` and the shared secret scanning workflow on every pull request.
 
 ## Release
