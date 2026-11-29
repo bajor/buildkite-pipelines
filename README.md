@@ -200,9 +200,10 @@ default branch, else `main`.
 
 ### `comments`
 
-Fails when tracked source code contains a comment: a line, block, or
-documentation comment, a Python docstring, or a suppression such as
-`// swiftlint:disable`, `// eslint-disable`, or `# noqa`. Each file is parsed
+Fails when tracked source code contains a comment: a line, block,
+documentation, or HTML-like (`<!--`) comment, a Python docstring (also in
+parentheses), or a suppression such as `// swiftlint:disable`,
+`// eslint-disable`, or `# noqa`. Each file is parsed
 with the tree-sitter grammar in ast-grep 0.51.3, downloaded from GitHub and
 checked against a pinned SHA-256, so `//` in a URL string or `#` in a heredoc
 is not a comment. Each finding names the file, line, column, and rule, for
@@ -217,14 +218,26 @@ example `App.swift:3:11: error[swift-comment]: Remove this comment.`
 | `.sh`, `.bash`, `.bats` | Bash |
 | No extension, with a shebang naming `sh`, `bash`, `dash`, `python`, `python3`, or `node` | That interpreter's grammar |
 
-- It reads the staged version of each file, so as a pre-commit hook it checks
-  exactly what the commit will contain. In CI the index matches the
-  checked-out commit.
-- Allowed: a shebang that starts a file, and the `// swift-tools-version:`
-  first line of `Package.swift`.
-- Skipped: files that `.gitattributes` marks `linguist-vendored` or
-  `linguist-generated`, such as vendored third-party source. A
-  `.gitattributes` line can exclude any path, so review changes to it.
+- It reads the staged bytes of each file, so as a pre-commit hook it checks
+  exactly what the commit will contain, from any subdirectory and in a sparse
+  checkout. In CI the index matches the checked-out commit. Attributes such
+  as `working-tree-encoding` do not change what it reads.
+- A file that ast-grep cannot read, such as one that is not UTF-8 or is too
+  large, fails with `unreadable-file`.
+- Allowed: a shebang with an absolute interpreter path (`#!/` or `#! /`) on
+  line 1, and a first line of `Package.swift` that is only
+  `// swift-tools-version:` and a version. A carriage return or Unicode line
+  separator inside line 1 makes it an ordinary line. The words after a
+  shebang's interpreter are not checked.
+- Skipped: files that a staged `.gitattributes` file marks
+  `linguist-vendored` or `linguist-generated`, such as vendored third-party
+  source. `.git/info/attributes`, `core.attributesFile`, the system file, and
+  `attr.tree` are ignored. A `.gitattributes` line can exclude any path, so
+  review changes to it.
+- In Swift, the grammar reads `/*` at the start of a string segment as a
+  comment, as in `"/**/*.swift"`. The check accepts it when that comment
+  cannot reach past the string, and reports it otherwise; split such a
+  string, for example `"/" + "*"`.
 - An extensionless file whose shebang names another interpreter fails; give it
   a supported extension. Other files, such as Markdown, YAML, and `Makefile`,
   are not read.
