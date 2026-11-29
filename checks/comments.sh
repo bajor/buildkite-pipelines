@@ -26,11 +26,13 @@ readonly swift_tools_line='^//[[:space:]]*swift-tools-version:[[:space:]]*[0-9]+
 # `env [-options]`, for example `bash` in `#!/usr/bin/env -S bash -e`.
 readonly shebang='^#![[:space:]]*([^[:space:]]*/)?(env([[:space:]]+-[^[:space:]]*)*[[:space:]]+([^[:space:]]*/)?)?([^[:space:]/]+)'
 readonly absolute_shebang='^#![[:space:]]*/'
+readonly coding_declaration='coding[:=]'
 readonly skipped_file='^sg: entity\|file\|(.*): skipped=([[:alnum:]]+)$'
 readonly file_summary='^sg: summary\|file: scannedFileCount=[0-9]+,skippedFileCount=([0-9]+)$'
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/comments.XXXXXX")"
 trap 'rm -rf "$work_dir"' EXIT
+work_dir="$(cd "$work_dir" && pwd)"
 readonly tree="$work_dir/tree" scripts="$work_dir/scripts" attributes="$work_dir/attributes"
 readonly isolated="$work_dir/git" empty="$work_dir/empty" report="$work_dir/report"
 readonly candidate_index="$work_dir/candidate-index"
@@ -50,14 +52,16 @@ count_paths() {
 
 # Runs git with work tree $1 on $isolated, an empty repository that reads the
 # checked repository's objects. Only files in $1 and the index in
-# $GIT_INDEX_FILE give it attributes; info/attributes, attr.tree, and the
-# global and system attributes files cannot.
-isolated_git() {
+# $GIT_INDEX_FILE give it attributes; info/attributes, attr.tree,
+# GIT_ATTR_SOURCE, and the global and system attributes files cannot.
+# GIT_COMMON_DIR would point it at the checked repository's config.
+isolated_git() (
   local work_tree="$1"
   shift
-  GIT_ATTR_NOSYSTEM=1 git -C "$work_tree" --git-dir="$isolated" --work-tree="$work_tree" \
-    -c core.attributesFile=/dev/null "$@"
-}
+  unset GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ATTR_SOURCE
+  GIT_ATTR_NOSYSTEM=1 exec git -C "$work_tree" --git-dir="$isolated" --work-tree="$work_tree" \
+    -c core.attributesFile=/dev/null -c attr.tree= "$@"
+)
 
 # Creates $isolated with the checked repository's object format, reading its
 # objects through an alternate, so no object is copied.
@@ -69,9 +73,21 @@ create_isolated_repository() {
   echo "$objects" > "$isolated/objects/info/alternates"
 }
 
+# Prints the object id of each NUL-separated index entry in file $1.
+object_ids() {
+  local entry meta
+  while IFS= read -r -d '' entry; do
+    meta="${entry%%$'\t'*}"
+    meta="${meta#* }"
+    echo "${meta%% *}"
+  done < "$1"
+}
+
 # Writes the staged entries in file $1 to a new index file $2. It has no
-# skip-worktree bits from a sparse checkout.
+# skip-worktree bits from a sparse checkout. Looking the blobs up in the
+# checked repository first fetches any that a partial clone left out.
 write_index() {
+  object_ids "$1" | GIT_NO_REPLACE_OBJECTS=1 git cat-file --batch-check > /dev/null
   GIT_INDEX_FILE="$2" isolated_git "$empty" update-index -z --index-info < "$1"
 }
 
@@ -173,12 +189,15 @@ type_scripts() {
 # needs: a shebang with an absolute interpreter path, or the
 # swift-tools-version line of a package manifest. A carriage return or a
 # Unicode line or paragraph separator inside line 1 fails it, because a
-# grammar would start a new line there that blanking line 1 would hide.
+# grammar would start a new line there that blanking line 1 would hide, and
+# so does a Python coding declaration, which changes how the other lines
+# decode.
 allowed_first_line() {
   local first=""
   IFS= read -r first < "$1" || true
   first="${first%$'\r'}"
   [[ "$first" != *$'\r'* && "$first" != *$'\xe2\x80\xa8'* && "$first" != *$'\xe2\x80\xa9'* ]] || return 1
+  [[ ! "$first" =~ $coding_declaration ]] || return 1
   [[ "$first" =~ $absolute_shebang || ("$1" =~ $swift_manifest && "$first" =~ $swift_tools_line) ]]
 }
 
