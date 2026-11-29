@@ -135,6 +135,7 @@ EOF
   printf '#! Explains this file.\nprint(1)\n' > Note.swift
   printf '#!/usr/bin/env python3\r# hidden\rprint(1)\r' > cr.py
   printf '#!/usr/bin/env node\xe2\x80\xa8/* hidden */ console.log(1)\n' > cli.js
+  printf '#!/usr/bin/env python3 -*- coding: utf-7 -*-\nx = 1  +ACM- hidden\n' > utf7.py
   mkdir Tools
   printf '// swift-tools-version:6.0 and a note\n' > Tools/Package.swift
   commit_all
@@ -144,6 +145,7 @@ EOF
   [[ "$output" == *"Note.swift:1:1: error[swift-comment]"* ]]
   [[ "$output" == *"cr.py:1:1: error[python-comment]"* ]]
   [[ "$output" == *"cli.js:1:1: error[javascript-comment]"* ]]
+  [[ "$output" == *"utf7.py:1:1: error[python-comment]"* ]]
   [[ "$output" == *"Tools/Package.swift:1:1: error[swift-comment]"* ]]
 }
 
@@ -180,6 +182,22 @@ EOF
   [[ "$output" == *"sub/nested.py:1:8: error[python-comment]"* ]]
 }
 
+@test "checks a file outside the sparse cone of a partial clone" {
+  mkdir sub
+  echo "x = 1  # outside" > top.py
+  echo "y = 2" > sub/inside.py
+  commit_all
+  git config uploadpack.allowFilter true
+  cd "$BATS_TEST_TMPDIR"
+  git clone -q --filter=blob:none --no-checkout "file://$BATS_TEST_TMPDIR/repo" partial
+  cd partial
+  git sparse-checkout set --no-cone /sub/
+  git checkout -q main
+  run "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"top.py:1:8: error[python-comment]"* ]]
+}
+
 @test "fails on a file that ast-grep cannot read" {
   printf 'name = "caf\xe9"  # comment\n' > latin.py
   commit_all
@@ -188,12 +206,12 @@ EOF
   [[ "$output" == *"latin.py:1:1: error[unreadable-file]"* ]]
 }
 
-@test "ignores an ast-grep configuration in a directory above its temporary files" {
+@test "ignores an ast-grep configuration in a directory above a relative TMPDIR" {
   printf 'languageGlobs:\n  html: ["*.py"]\n' > sgconfig.yml
   echo "x = 1  # note" > tool.py
   commit_all
   mkdir .tmp
-  TMPDIR="$PWD/.tmp" run "$PLUGIN_DIR/checks/comments.sh"
+  TMPDIR=.tmp run "$PLUGIN_DIR/checks/comments.sh"
   [ "$status" -eq 1 ]
   [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
 }
@@ -243,15 +261,29 @@ EOF
   [[ "$output" == *"Skipped 2 files marked linguist-vendored or linguist-generated."* ]]
 }
 
-@test "ignores attributes that are not in a staged .gitattributes file" {
+@test "ignores attributes that are not in a staged .gitattributes file and leaves .git/config unchanged" {
   echo "x = 1  # note" > tool.py
   commit_all
   echo "*.py linguist-vendored" > "$BATS_TEST_TMPDIR/attributes"
   echo "*.py linguist-generated" > .git/info/attributes
+  attributes_blob="$(echo "* linguist-generated" | git hash-object -w --stdin)"
+  tree="$(printf '100644 blob %s\t.gitattributes\n' "$attributes_blob" | git mktree)"
+  cp .git/config "$BATS_TEST_TMPDIR/config"
   run env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.attributesFile \
     GIT_CONFIG_VALUE_0="$BATS_TEST_TMPDIR/attributes" "$PLUGIN_DIR/checks/comments.sh"
   [ "$status" -eq 1 ]
   [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
+  run env GIT_ATTR_SOURCE="$tree" "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
+  run env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=attr.tree GIT_CONFIG_VALUE_0="$tree" \
+    "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
+  run env GIT_COMMON_DIR="$PWD/.git" "$PLUGIN_DIR/checks/comments.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tool.py:1:8: error[python-comment]"* ]]
+  cmp .git/config "$BATS_TEST_TMPDIR/config"
 }
 
 @test "reports only the comment in valid code that its grammar cannot fully parse" {

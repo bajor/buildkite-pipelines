@@ -226,13 +226,14 @@ example `App.swift:3:11: error[swift-comment]: Remove this comment.`
   large, fails with `unreadable-file`.
 - Allowed: a shebang with an absolute interpreter path (`#!/` or `#! /`) on
   line 1, and a first line of `Package.swift` that is only
-  `// swift-tools-version:` and a version. A carriage return or Unicode line
-  separator inside line 1 makes it an ordinary line. The words after a
+  `// swift-tools-version:` and a version. A carriage return, a Unicode line
+  separator, or a Python coding declaration (`coding:`) inside line 1 makes
+  it an ordinary line. The words after a
   shebang's interpreter are not checked.
 - Skipped: files that a staged `.gitattributes` file marks
   `linguist-vendored` or `linguist-generated`, such as vendored third-party
-  source. `.git/info/attributes`, `core.attributesFile`, the system file, and
-  `attr.tree` are ignored. A `.gitattributes` line can exclude any path, so
+  source. `.git/info/attributes`, `core.attributesFile`, the system file,
+  `attr.tree`, and `GIT_ATTR_SOURCE` are ignored. A `.gitattributes` line can exclude any path, so
   review changes to it.
 - In Swift, the grammar reads `/*` at the start of a string segment as a
   comment, as in `"/**/*.swift"`. The check accepts it when that comment
